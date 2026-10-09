@@ -372,11 +372,9 @@ onclick="window.history.back();">返回</a>
     length = int(req_head.get('Content-Length',-1))
     if length > MAX_UPLOAD_SIZE:
         log_addr("尝试提交过大表单:",convert_size(MAX_UPLOAD_SIZE))
-        msg = f"提交失败，数据量大于 {convert_size(MAX_UPLOAD_SIZE)} "
-        # TODO: 会导致客户端浏览器显示“已重置连接”
+        msg = f"提交失败，总数据量大于 {convert_size(MAX_UPLOAD_SIZE)} "
         return Response(STATUS_413, {}, template.format(title="提交失败",msg=msg).encode())
     content_type, formdata_info = parse_line(req_head["Content-Type"])
-    is_multipart_form = content_type == "multipart/form-data"
 
     if len(content) < length: # 内容不完整，尝试继续接收数据
         chunks = []
@@ -392,14 +390,14 @@ onclick="window.history.back();">返回</a>
 
     if length != -1:content = content[:length] # 截断过长的数据
 
-    if is_multipart_form: # 处理多部分表单，如上传文件等请求
+    if content_type == "multipart/form-data": # 处理多部分表单，如上传文件等请求
         form = {}
         for data in split_formdata(content, formdata_info["boundary"]):
             _, info = get_request_info(data, include_req_line = False)
             # Content-Disposition类似于: form-data; name="file"; filename="\xe5\x9b\xbe.jpg"
             content_type, disposition = parse_line(info["Content-Disposition"], use_eval=True)
             idx = data.find(b"\r\n\r\n")
-            if idx == -1:data=b""
+            if idx == -1:data = b""
             data = data[idx + 4:] # 内容数据
 
             if "filename" in disposition:
@@ -457,8 +455,8 @@ def get_request_info(data: bytes, include_req_line = True):
     return req_line,req_head
 
 def handle_get(req_line,req_head):
-    url=unquote(req_line.split(' ')[1])
-    direc,query,fragment=parse_head(req_line)
+    url = unquote(req_line.split(' ')[1])
+    direc,query,fragment = parse_head(req_line)
     if "Range" in req_head: # 断点续传
         start, end = parse_range(req_head["Range"])
         log_addr("访问URL: {} (从 {} 到 {} 断点续传)".format(url,
@@ -488,11 +486,16 @@ def handle_client(sock: socket.socket):# 处理客户端请求
 
         # 获取响应数据，response可以为bytes类型，或一个生成器
         if raw.startswith(b"POST"): # POST请求
-            response = handle_post(sock,req_head,raw.splitlines()[-1])
-        else: # GET请求
+            idx = raw.find(b"\r\n\r\n")
+            response = handle_post(sock,req_head,
+                                   raw[idx+4:] if idx != -1 else b"")
+        elif raw.startswith(b"GET"):
             response = handle_get(req_line,req_head)
+        else: # 未知请求
+            keep_alive = False; response = None
 
         try:
+            if response is None: continue
             if keep_alive:
                 response.head.update({"Connection": "keep-alive",
                                       "Keep-Alive": f"timeout={TIMEOUT}"})
