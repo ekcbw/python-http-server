@@ -6,12 +6,14 @@ import socket, mimetypes
 from typing import Iterator, Dict
 from ast import literal_eval
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, quote, unquote
+from html import escape
 import chardet
 
 STATUS_100 = b"HTTP/1.1 100 Continue\r\n"
 STATUS_OK = b"HTTP/1.1 200 OK\r\n"
 STATUS_206 = b"HTTP/1.1 206 Partial Content\r\n"
+STATUS_400 = b"HTTP/1.1 400 Bad Request\r\n"
 STATUS_404 = b"HTTP/1.1 404 Not Found\r\n"
 STATUS_413 = b"HTTP/1.1 413 Payload Too Large\r\n"
 STATUS_ACCEPT_RANGES = b"Accept-Ranges: bytes\r\n"
@@ -127,14 +129,16 @@ class Response:
 
 def _read_file_helper(file,chunk_size,start,end) -> Iterator[bytes]:
     # 分段读取文件的生成器，也负责关闭文件
-    file.seek(start)
-    total=0
-    while total<end-start:
-        size=min(chunk_size,end-start-total)
-        data=file.read(size)
-        total+=size
-        yield data
-    file.close()
+    try:
+        file.seek(start)
+        total=0
+        while total<end-start:
+            size=min(chunk_size,end-start-total)
+            data=file.read(size)
+            total+=size
+            yield data
+    finally:
+        file.close()
 def _slice_helper(data:bytes,size) -> Iterator[bytes]:
     n=len(data)
     for i in range(0,n,size):
@@ -159,7 +163,11 @@ def parse_range(range_): # 解析Range字段
     range_=range_.split("=",1)[1]
     start,end=range_.split("-")
     start = int(start) if start else None
-    end = int(end)+1 if end else None
+    end = int(end) if end else None
+    if start is None and end is not None: # 后缀范围
+        start, end = -end, None
+    elif end is not None:
+        end += 1
     return start, end
 
 def split_formdata(data: bytes, boundary: str):
@@ -216,27 +224,27 @@ def check_content_type(path) -> str | None: # 检查文件扩展名并返回cont
     return mime_type
 
 def parse_head(req_line): # 解析请求头中的路径和查询参数
-    url = unquote(req_line.split(' ')[1])[1:] # 获取请求的路径, 在请求数据第一行
+    url = unquote(req_line.split(' ')[1]) # 获取请求的路径, 在请求数据第一行
     parse_result = urlparse(url)
     direc,query_str,fragment = parse_result.path,\
         parse_result.query,parse_result.fragment
     query = parse_qs(query_str,keep_blank_values=True)
     fragment = fragment or None
-    if direc == "": # 路径为空，则用当前路径
+    direc=direc.replace("\\","/").lstrip("/")
+    if direc == "": # 路径为空，使用当前路径
         direc="."
-    direc=direc.replace("\\","/")
     if direc[-1]=="/": # 去除末尾多余的斜杠
         direc=direc[:-1]
     return direc,query,fragment
 
 def list_dir(direc) -> Response:
     path = os.path.join(_server_root_dir, direc)
-    response = f"""\
+    response = [f"""\
 <!DOCTYPE html><html><head>
 <meta http-equiv="content-type" content="text/html;charset=utf-8">
-<title>{direc} 的目录</title>
+<title>{escape(direc)} 的目录</title>
 </head><body>
-<h1>{direc} 的目录</h1>""".encode()
+<h1>{escape(direc)} 的目录</h1>""".encode()]
     # 获取当前路径下的各个文件、目录名
     subdirs=[] # 子目录名
     subfiles=[] # 子文件名
@@ -248,23 +256,27 @@ def list_dir(direc) -> Response:
     subdirs.sort(key=lambda s:s.lower()) # 升序排序
     subfiles.sort(key=lambda s:s.lower())
 
+    quoted_direc = quote(direc, safe="/")
     if direc != ".":
-        response += f'\n<p><a href="/{direc}/..">[上级目录]</a></p>'.encode()
+        response.append(f'\n<p><a href="/{quoted_direc}/..">[上级目录]</a></p>'.encode())
     # 依次显示各个子文件、目录
     for sub in subdirs:
-        response += f'\n<p><a href="/{direc}/{sub}">[{sub}]</a></p>'.encode()
+        response.append(
+            f'\n<p><a href="/{quoted_direc}/{quote(sub)}">[{escape(sub)}]</a></p>'.encode())
     for sub in subfiles:
         size = convert_size(os.path.getsize(os.path.join(path,sub)))
-        response += f'''\n<p><a href="/{direc}/{sub}">{sub}</a>\
-<span style="color: #707070;">&nbsp;{size}</span></p>'''.encode()
+        response.append(
+            f'''\n<p><a href="/{quoted_direc}/{quote(sub)}">{escape(sub)}</a>\
+<span style="color: #707070;">&nbsp;{size}</span></p>'''.encode())
 
-    response += b"\n</body></html>"
-    return Response(STATUS_OK, {}, response)
+    response.append(b"\n</body></html>")
+    return Response(STATUS_OK, {}, b"".join(response))
 
 def get_file(path,start=None,end=None) -> Response: # 返回文件的数据
     size = os.path.getsize(path)
     if start is not None or end is not None:
         start = start or 0
+        if start < 0: start += size # 负索引开始
         end = min(end, size) if end is not None else size # end变量为不包含
         length = end - start
     else:
@@ -273,8 +285,9 @@ def get_file(path,start=None,end=None) -> Response: # 返回文件的数据
 
     status = STATUS_206 if start > 0 else STATUS_OK
     head = {"Accept-Ranges": "bytes",
-            "Content-Length": str(length), # 加入文件长度
-            "Content-Range": f"bytes {start}-{end-1}/{size}"}
+            "Content-Length": str(length)} # 加入文件长度
+    if start != 0 or end != size:
+        head["Content-Range"] = f"bytes {start}-{end-1}/{size}"
     if content_type is not None:
         head["Content-Type"] = content_type # 加入content-type
     body = _read_file_helper(open(path,'rb'),CHUNK_SIZE,start,end) # 分段读取文件
@@ -326,8 +339,8 @@ def getcontent(direc,query=None,fragment=None,start=None,end=None) -> Response: 
 <title>404</title>
 </head><body>
 <h1>404 Not Found</h1>
-<p>页面 /{direc} 未找到</p>
-<a href="/{direc}/..">返回上一级</a>
+<p>页面 /{escape(direc)} 未找到</p>
+<a href="/{quote(direc, safe="/")}/..">返回上一级</a>
 <a href="/">返回首页</a>
 </body></html>
 """.encode())
@@ -375,6 +388,8 @@ onclick="window.history.back();">返回</a>
         msg = f"提交失败，总数据量大于 {convert_size(MAX_UPLOAD_SIZE)} "
         return Response(STATUS_413, {}, template.format(title="提交失败",msg=msg).encode())
     content_type, formdata_info = parse_line(req_head["Content-Type"])
+    if content_type == "multipart/form-data" and not formdata_info.get("boundary"):
+        return Response(STATUS_400)
 
     if len(content) < length: # 内容不完整，尝试继续接收数据
         chunks = []
