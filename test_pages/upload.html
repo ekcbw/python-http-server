@@ -7,8 +7,9 @@
 </head>
 <body>
     <h2>上传文件</h2>
-    <form action="/upload" method="POST" enctype="multipart/form-data">
-        <div>
+    <form action="/upload" method="POST" enctype="multipart/form-data"
+        style="display: flex; flex-direction: column; gap: 2px;">
+        <div style="display: flex; gap: 4px;">
             <label for="file">文件:</label>
             <input type="file" id="file" name="file" required>
         </div>
@@ -18,13 +19,18 @@
         </div>
         <div>
             <input type="radio" id="input-image" name="filetype" value="image">
-            <label for="input-image">图片</label>
+            <label for="input-image">图像</label>
         </div>
         <div>
             <input type="radio" id="input-other" name="filetype" value="other">
             <label for="input-other">其他</label>
         </div>
-        <button type="submit">上传</button>
+        <div style="display: flex; gap: 5px;">
+            <label for="file">描述:</label>
+            <input type="text" name="description">
+        </div>
+        <button type="submit"
+            style="align-self: flex-start; margin-top: 8px;">上传</button>
     </form>
 </body>
 </html>

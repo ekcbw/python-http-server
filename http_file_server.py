@@ -110,10 +110,10 @@ class RedirectedOutput:
 
 class Response:
     body: bytes|Iterator[bytes]
-    def __init__(self, status, head: Dict[str, str] = {},
+    def __init__(self, status, head: Dict[str, str] = None,
                  body: bytes|Iterator[bytes] = b"", chunk_size = CHUNK_SIZE):
         self.status = status
-        self.head = head
+        self.head = head if head is not None else {}
         self.body = body
         self.chunk_size = chunk_size
     def iter(self) -> Iterator[bytes]:
@@ -150,7 +150,7 @@ def log_addr(*args, sep=" ", file=None, flush=False): # 带时间和IP地址、�
 {sep}{sep.join(str(arg) for arg in args)}""",
           file=file,flush=flush)
 
-def convert_size(num): # 将整数转换为数据单位
+def convert_size(num): # 将整数转换为大小单位
     units = ["", "K", "M", "G", "T", "P", "E", "Z", "Y"]
 
     for unit in units:
@@ -237,6 +237,9 @@ def parse_head(req_line): # 解析请求头中的路径和查询参数
         direc=direc[:-1]
     return direc,query,fragment
 
+def is_unsafe_path_part(part): # 判断windows上可能逃逸的路径
+    return ":" in part or part != "." and part.endswith((" ", "."))
+
 def list_dir(direc) -> Response:
     path = os.path.join(_server_root_dir, direc)
     response = [f"""\
@@ -300,8 +303,11 @@ def getcontent(direc,query=None,fragment=None,start=None,end=None) -> Response: 
     # 将direc转换为系统路径, 放入path
     path = os.path.join(_server_root_dir,direc)
     try:
-        if ".." in direc.split("/"): # 禁止访问上层目录
+        parts = direc.split("/")
+        if ".." in parts: # 禁止访问上层目录
             raise OSError # 引发错误, 进入except语句
+        if sys.platform == "win32" and any(is_unsafe_path_part(p) for p in parts):
+            raise OSError
         if os.path.isdir(path):
             # 找出路径中名为index的文件，若有则直接读取
             file=None
@@ -368,7 +374,7 @@ def send_response(sock, response: Response):
         sock.sendall(chunk)
     if _send_speed > 0 and total >= _send_speed*(1<<20) \
         or _send_speed <= 0 and total >= 1<<27: # 如果预计发送时间超过1秒，或不限速时大于128MB
-        log_addr("较大响应 (%s) 发送完毕" % convert_size(total))
+        log_addr(f"较大响应 ({convert_size(total)}) 发送完毕")
 
 def handle_post(sock,req_head,content) -> Response:
     template = """
@@ -416,22 +422,25 @@ onclick="window.history.back();">返回</a>
             data = data[idx + 4:] # 内容数据
 
             if "filename" in disposition:
+                filename = disposition["filename"]
                 os.makedirs(UPLOAD_PATH,exist_ok=True)
                 if len(data) > MAX_FILE_SIZE:
-                    log_addr("尝试提交过大的文件:",disposition["filename"],
+                    log_addr(f"尝试提交过大的文件: {filename!r}",
                              convert_size(len(data)))
                     title = "提交失败"
                     msg = f"提交失败，最大仅允许 {convert_size(MAX_FILE_SIZE)} 的文件"
                     return Response(STATUS_413, {}, template.format(title=title,msg=msg).encode())
-                if "/" in disposition["filename"] or "\\" in disposition["filename"]:
-                    log_addr("无效路径:",disposition["filename"])
+
+                if "/" in filename or "\\" in filename or (
+                        sys.platform == "win32" and is_unsafe_path_part(filename)):
+                    log_addr(f"无效路径: {filename!r}")
                     return Response(STATUS_413)
 
-                filename = os.path.join(UPLOAD_PATH,disposition["filename"])
-                with open(filename,"wb") as f:
+                save_path = os.path.join(UPLOAD_PATH,filename)
+                with open(save_path,"wb") as f:
                     f.write(data) # 保存上传的文件
-                log_addr("上传文件:",disposition["filename"])
-                form[disposition["name"]] = filename
+                log_addr(f"上传文件: {save_path!r}")
+                form[disposition["name"]] = save_path
             else:
                 try: data = data.decode()
                 except UnicodeDecodeError: pass
@@ -464,7 +473,7 @@ def get_request_info(data: bytes, include_req_line = True):
         lst = line.split(':', 1)
         try:
             key, value = lst[0].strip(), lst[1].strip()
-            req_head[key] = value
+            req_head[key.title()] = value
         except (ValueError, IndexError): # 不是请求头信息时
             pass
     return req_line,req_head
@@ -474,50 +483,77 @@ def handle_get(req_line,req_head):
     direc,query,fragment = parse_head(req_line)
     if "Range" in req_head: # 断点续传
         start, end = parse_range(req_head["Range"])
-        log_addr("访问URL: {} (从 {} 到 {} 断点续传)".format(url,
+        log_addr("访问URL: {!r} (从 {} 到 {} 断点续传)".format(url,
             convert_size(start) if start is not None else None,
             convert_size(end) if end is not None else "末尾"))
         return getcontent(direc,query,fragment,start,end) # end索引为包含
     else:
-        log_addr("访问URL:",url)
+        log_addr(f"访问URL: {url!r}")
         return getcontent(direc,query,fragment) # 获取目录的数据
 
 def handle_client(sock: socket.socket):# 处理客户端请求
     sock.settimeout(TIMEOUT)
-    keep_alive = True
-    
-    while keep_alive:
+    buffer = b"" # 已接收但尚未处理的数据
+
+    def recv_more():
+        nonlocal buffer
         try:
-            raw = sock.recv(RECV_LENGTH)
+            data = sock.recv(RECV_LENGTH)
         except (ConnectionError, TimeoutError) as err:
             log_addr(f"连接异常 ({type(err).__name__}): {err}")
-            break
-        if not raw: break # 忽略空数据
+            return False
+        if not data: return False # 连接已关闭
+        buffer += data
+        return True
 
-        req_line,req_head = get_request_info(raw)
-        if req_head.get("Connection", "").lower() == 'close':
-            keep_alive = False
+    while True:
+        # 读取请求头部
+        while b"\r\n\r\n" not in buffer:
+            if not recv_more(): return
+
+        idx = buffer.find(b"\r\n\r\n")
+        req_line,req_head = get_request_info(buffer[:idx+4])
         log_addr(f"{req_line!r} {req_head}", file=_log_file_reqhead) # 记录请求头
 
+        parts = req_line.split() if req_line else []
+        method = parts[0] if parts else ""
+        http_version = parts[-1] if parts else ""
+        connection = {token.strip() for token in
+                      req_head.get("Connection", "").lower().split(",")}
+        keep_alive = "close" not in connection if http_version == "HTTP/1.1" \
+                     else "keep-alive" in connection
+
+        # 读取请求体，剩余数据用于下一请求
+        content_length = max(int(req_head.get('Content-Length', 0)), 0)
+        body_start = idx + 4
+        if content_length > MAX_UPLOAD_SIZE:
+            keep_alive = False
+        else:
+            while len(buffer) < body_start + content_length:
+                if not recv_more(): return
+        body = buffer[body_start:body_start+content_length]
+        buffer = buffer[body_start+content_length:]
+
         # 获取响应数据，response可以为bytes类型，或一个生成器
-        if raw.startswith(b"POST"): # POST请求
-            idx = raw.find(b"\r\n\r\n")
-            response = handle_post(sock,req_head,
-                                   raw[idx+4:] if idx != -1 else b"")
-        elif raw.startswith(b"GET"):
+        if method == "POST": # POST请求
+            response = handle_post(sock,req_head,body)
+        elif method == "GET":
             response = handle_get(req_line,req_head)
         else: # 未知请求
             keep_alive = False; response = None
 
         try:
-            if response is None: continue
+            if response is None: return
             if keep_alive:
                 response.head.update({"Connection": "keep-alive",
                                       "Keep-Alive": f"timeout={TIMEOUT}"})
+            else:
+                response.head.update({"Connection": "close"})
             send_response(sock, response) # 向客户端分段发送响应数据
         except (ConnectionError, TimeoutError) as err:
             log_addr(f"连接异常 ({type(err).__name__}): {err}")
-            break
+            return
+        if not keep_alive: return
 
 def handle_client_thread(sock, address): # 仅用于发生异常时输出错误信息
     _cur_address.addr = address
